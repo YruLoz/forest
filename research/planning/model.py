@@ -10,6 +10,7 @@ import json
 import inspect
 import time
 import uuid
+from itertools import islice
 from pathlib import Path
 
 from research.agents.context_store import (ContextStore, pack_context, recover_context_rejection, message_chars,
@@ -19,6 +20,9 @@ from research.agents.processes import atomic_json
 from research.agents.provider import ProviderError
 from .loop import compact_planning_context
 
+
+MAX_OUTPUT_CHUNKS = 32
+MISSING_INDEX_PREVIEW = 8
 
 READ = {
     'type': 'function', 'name': 'read_context_segment', 'strict': True,
@@ -414,7 +418,7 @@ def context_model_json(client, messages, workspace, *, char_hint=48000, material
         footer={'role':'user','content':'CURRENT TASK STATE: '+json.dumps({'next_required':pending,
                 'mandatory_controls_read':pending is None,'redundant_reads':state.get('redundant_reads',0)},ensure_ascii=False)+
                 (' Read the exact next_required page; its original control authority is retained.' if pending else
-                 (' All controls have been read. The previous complete response exceeded available output capacity. Submit each independently valid JSON object as result_json using the envelope {"_forest_chunk":{"index":0,"total":N},"content":{...}}. Choose a finite total; each index must be submitted exactly once. Partition arrays by rows/items and objects by disjoint keys. The service will merge and validate all chunks before returning any result. Next required index: '+str(next((i for i in range(split.get('total') or 0) if str(i) not in split.get('received',{})),0))+'.'
+                 (' All controls have been read. The previous complete response exceeded available output capacity. Submit each independently valid JSON object as result_json using the envelope {"_forest_chunk":{"index":0,"total":N},"content":{...}}. Choose a total from 2 to ' + str(MAX_OUTPUT_CHUNKS) + '; each index must be submitted exactly once. Partition arrays by rows/items and objects by disjoint keys. The service will merge and validate all chunks before returning any result. Next required index: '+str(next((i for i in range(split.get('total') or 0) if str(i) not in split.get('received',{})),0))+'.'
                   if split.get('pending') else
                   ' All mandatory controls have been read. Now produce the complete originally requested JSON via submit_result; the output contract is visible above. Do not restart a fully read segment or return a summary of the context. Re-read only a concrete missing detail needed for the actual deliverable.'))}
         messages.append(footer)
@@ -482,19 +486,23 @@ def context_model_json(client, messages, workspace, *, char_hint=48000, material
                     metadata=proposed_value['_forest_chunk']
                     index,total=metadata.get('index'),metadata.get('total')
                     if (isinstance(index,bool) or not isinstance(index,int) or index<0
-                            or isinstance(total,bool) or not isinstance(total,int) or total<2 or index>=total
+                            or isinstance(total, bool) or not isinstance(total, int)
+                            or not 2 <= total <= MAX_OUTPUT_CHUNKS or index >= total
                             or not isinstance(proposed_value['content'],dict)):
-                        raise ValueError('JSON chunk requires a valid zero-based index, finite total >=2, and complete object content')
+                        raise ValueError('JSON chunk requires a valid zero-based index, total between 2 and '
+                                         f'{MAX_OUTPUT_CHUNKS}, and complete object content')
                     if chunk.get('total') not in (None,total):
                         raise ValueError('JSON chunk total changed during one output assembly')
                     received=chunk.setdefault('received',{})
                     if str(index) in received:
                         raise ValueError('Duplicate JSON chunk index; do not repeat output or spend another request')
                     received[str(index)]=proposed_value['content']; chunk.update(total=total,pending=True)
-                    missing=[item for item in range(total) if str(item) not in received]
-                    if missing:
-                        reply({'status':'chunk_recorded','next_required_index':missing[0],
-                               'missing_indices':missing,'total':total,'graph_applied':False},call_id)
+                    if len(received) < total:
+                        missing = (i for i in range(total) if str(i) not in received)
+                        preview = list(islice(missing, MISSING_INDEX_PREVIEW))
+                        reply({'status': 'chunk_recorded', 'next_required_index': preview[0],
+                               'missing_indices': preview, 'missing_count': total - len(received),
+                               'total': total, 'graph_applied': False}, call_id)
                         state['output_split_recovery']=chunk
                         save()
                         continue
