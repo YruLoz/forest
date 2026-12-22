@@ -319,3 +319,66 @@ def test_provider_complete_and_truncation_growth_use_same_schema(monkeypatch, na
     assert result['text'] == '{"ok":true}'
     assert [request['max_output_tokens'] for request in requests] == [1000, 1500]
     assert all(request.get('tools') == tools for request in requests)
+
+
+def _submit_planning_chunks(tmp_path, chunks):
+    from research.agents.context_store import ContextStore
+
+    submissions = iter(chunks)
+    checkpoints = []
+
+    class Provider:
+        native_tools = False
+        api = 'chat_completions'
+
+        def __init__(self):
+            self.config = {'working_context_chars': 24_000}
+            self.calls = 0
+
+        def complete(self, messages, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise ProviderError('truncated', code='incomplete_response',
+                                    incomplete_reason='max_output_tokens')
+            session = next((tmp_path / 'context_sessions').iterdir())
+            pending = ContextStore(session).pending()
+            if pending:
+                action = {'tool': 'read_context_segment', 'arguments': {
+                    'segment_id': pending['segment_id'], 'offset': pending['offset'], 'limit': 6000}}
+            else:
+                saved = json.loads((session / 'session.json').read_text())
+                checkpoints.append(saved)
+                submission = next(submissions, None)
+                assert submission is not None, saved['output_split_recovery']
+                index, total = submission
+                chunk = {'_forest_chunk': {'index': index, 'total': total}, 'content': {'items': [index]}}
+                action = {'tool': 'submit_result', 'arguments': {'result_json': json.dumps(chunk)}}
+            return {'text': json.dumps(action), 'usage': {'input_tokens': 40, 'output_tokens': 20},
+                    'model': 'offline', 'request_id': f'req-{self.calls}', 'elapsed': 0.01}
+
+    proposal, _ = context_model_json(Provider(), [{'role': 'user', 'content': 'Return items.'}], tmp_path)
+    return proposal, checkpoints
+
+
+@pytest.mark.parametrize('total', [1, True, 2.5, '2', 33])
+def test_invalid_chunk_total_leaves_recovery_unchanged(tmp_path, total):
+    proposal, checkpoints = _submit_planning_chunks(tmp_path, [(0, total), (1, 2), (0, 2)])
+    before, rejected, partial = checkpoints
+    assert rejected['output_split_recovery'] == before['output_split_recovery']
+    assert 'total' in rejected['format_errors'][-1]['error']
+    assert json.loads(partial['messages'][-1]['content'])['missing_indices'] == [0]
+    assert proposal == {'items': [0, 1]}
+
+
+def test_chunk_limit_and_progress_during_recovery(tmp_path):
+    chunks = [(1, 32), (1, 32), (2, 33), (0, 32)] + [(i, 32) for i in range(2, 32)]
+    proposal, checkpoints = _submit_planning_chunks(tmp_path, chunks)
+    partial, repeated, oversized = checkpoints[1:4]
+    progress = json.loads(partial['messages'][-1]['content'])
+    assert progress['missing_indices'] == [0, 2, 3, 4, 5, 6, 7, 8]
+    assert progress['next_required_index'] == 0
+    assert progress['missing_count'] == 31
+    assert 'Duplicate' in repeated['format_errors'][-1]['error']
+    for rejected in (repeated, oversized):
+        assert rejected['output_split_recovery'] == partial['output_split_recovery']
+    assert proposal == {'items': list(range(32))}
